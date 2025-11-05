@@ -1,0 +1,167 @@
+# .github/workflows/bootstrap.yml
+
+name: Bootstrap Terraform (Backend + IAM para OIDC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        description: "Região AWS"
+        type: string
+        required: false
+        default: "us-east-1"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  bootstrap:
+    if: ${{ vars.AWS_ROLE_ARN == '' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: bootstrap-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ inputs.aws_region || 'us-east-1' }}
+    steps:
+      # Clona o repositório na VM do runner
+      - name: Baixar repositório
+        uses: actions/checkout@v3
+
+      # Garante que os secrets de Access Keys estão configurados para autenticar na AWS
+      - name: Validar secrets de Access Keys
+        run: |
+          if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
+            echo "::error::Secrets AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY são obrigatórios para o bootstrap (sem OIDC)."; exit 1
+          fi
+
+      # Configura credenciais AWS via Access Keys (sem OIDC) apenas para o bootstrap
+      - name: Configurar credenciais AWS (Access Keys)
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Instala o Terraform CLI no runner
+      - name: Instalar Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_wrapper: false
+
+      # Inicializa o diretório Terraform do bootstrap
+      - name: Terraform Init (Bootstrap)
+        run: terraform -chdir=./terraform-bootstrap init
+
+      # Lê valores do terraform-bootstrap/terraform.tfvars e exporta variáveis de ambiente
+      - name: Ler tfvars do bootstrap (exportar variáveis)
+        run: |
+          FILE="terraform-bootstrap/terraform.tfvars"
+          get() { sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]+)\"[[:space:]]*$/\1/p" "$FILE" | tail -n1; }
+          for v in tfstate_bucket_name tfstate_dynamodb_table_name iam_role_name iam_policy_name github_repo github_branch; do
+            val=$(get "$v" || true)
+            if [ -n "$val" ]; then echo "$v=$val" >> $GITHUB_ENV; fi
+          done
+
+      # Importa recursos já existentes para o state do Terraform (idempotência)
+      - name: Importar recursos existentes (idempotente)
+        run: |
+          set -euo pipefail
+          cd ./terraform-bootstrap
+          if [ -n "${tfstate_bucket_name:-}" ] && aws s3api head-bucket --bucket "${tfstate_bucket_name}" 2>/dev/null; then
+            terraform import aws_s3_bucket.terraform_state "${tfstate_bucket_name}" || true
+          fi
+          if [ -n "${tfstate_dynamodb_table_name:-}" ] && aws dynamodb describe-table --table-name "${tfstate_dynamodb_table_name}" >/dev/null 2>&1; then
+            terraform import aws_dynamodb_table.terraform_state_lock "${tfstate_dynamodb_table_name}" || true
+          fi
+          OIDC_ARN=$(aws iam list-open-id-connect-providers | jq -r '.OpenIDConnectProviderList[] | select(.Arn | contains("token.actions.githubusercontent.com")) | .Arn' | head -n1)
+          if [ -n "$OIDC_ARN" ]; then
+            terraform import aws_iam_openid_connect_provider.github "$OIDC_ARN" || true
+          fi
+          if [ -n "${iam_policy_name:-}" ]; then
+            POLICY_ARN=$(aws iam list-policies --scope Local --query "Policies[?PolicyName=='${iam_policy_name}'].Arn" --output text 2>/dev/null || true)
+            if [ -n "$POLICY_ARN" ] && [ "$POLICY_ARN" != "None" ]; then
+              terraform import aws_iam_policy.github_actions "$POLICY_ARN" || true
+            fi
+          fi
+          if [ -n "${iam_role_name:-}" ] && aws iam get-role --role-name "${iam_role_name}" >/dev/null 2>&1; then
+            terraform import aws_iam_role.github_actions "${iam_role_name}" || true
+          fi
+          if [ -n "${POLICY_ARN:-}" ] && [ "$POLICY_ARN" != "None" ] && [ -n "${iam_role_name:-}" ]; then
+            terraform import aws_iam_role_policy_attachment.attach "${iam_role_name}/${POLICY_ARN}" || true
+          fi
+          cd ..
+
+      # Aplica o módulo de bootstrap: S3 + DynamoDB + OIDC + IAM
+      - name: Terraform Apply (Bootstrap)
+        run: terraform -chdir=./terraform-bootstrap apply -auto-approve
+
+      # Garante que a trust policy da Role reflete repo/branch informados nos tfvars
+      - name: Garantir trust policy da Role (repo/branch)
+        run: |
+          set -euo pipefail
+          if [ -z "${iam_role_name:-}" ] || [ -z "${github_repo:-}" ] || [ -z "${github_branch:-}" ]; then
+            echo "Skipping trust policy update (missing iam_role_name/github_repo/github_branch)"; exit 0
+          fi
+          OIDC_ARN=$(aws iam list-open-id-connect-providers | jq -r '.OpenIDConnectProviderList[] | select(.Arn | contains("token.actions.githubusercontent.com")) | .Arn' | head -n1)
+          if [ -z "$OIDC_ARN" ]; then echo "OIDC provider not found; skipping"; exit 0; fi
+          cat > trust.json <<EOF
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {"Federated": "$OIDC_ARN"},
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
+                  "StringLike": {"token.actions.githubusercontent.com:sub": "repo:${github_repo}:ref:refs/heads/${github_branch}"}
+                }
+              }
+            ]
+          }
+          EOF
+          aws iam update-assume-role-policy --role-name "${iam_role_name}" --policy-document file://trust.json || true
+
+      # Captura o ARN da Role criada/atualizada para uso nos outros workflows
+      - name: Capturar ARN da Role
+        id: capture_role
+        run: |
+          set -euo pipefail
+          ARN=$(terraform -chdir=./terraform-bootstrap output -raw github_actions_role_arn)
+          echo "role_arn=$ARN" >> $GITHUB_OUTPUT
+
+      # Salva o ARN em arquivo dentro de bootstrap_outputs/
+      - name: Escrever saídas do bootstrap
+        run: |
+          mkdir -p bootstrap_outputs
+          echo "${{ steps.capture_role.outputs.role_arn }}" > bootstrap_outputs/aws_role_arn.txt
+
+      # Publica o diretório de saídas como artifact do workflow
+      - name: Upload do artifact de saídas
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-outputs
+          path: bootstrap_outputs
+
+      # Tenta gravar a variável de repositório AWS_ROLE_ARN (ignora falhas de permissão)
+      - name: Definir variável de repositório AWS_ROLE_ARN
+        if: ${{ steps.capture_role.outputs.role_arn != '' }}
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const name = 'AWS_ROLE_ARN';
+            const value = '${{ steps.capture_role.outputs.role_arn }}';
+            try {
+              await github.request('GET /repos/{owner}/{repo}/actions/variables/{name}', { owner, repo, name });
+              await github.request('PATCH /repos/{owner}/{repo}/actions/variables/{name}', { owner, repo, name, value });
+            } catch (e) {
+              try { await github.request('POST /repos/{owner}/{repo}/actions/variables', { owner, repo, name, value }); } catch (_) {}
+            } 
+
+

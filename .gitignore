@@ -1,0 +1,20 @@
+# Terraform files
+#*.tfvars
+*.tfstate
+*.tfstate.*
+.terraform/
+crash.log
+terraform.log
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+
+# macOS files
+.DS_Store
+
+# IDE files
+.idea/
+.vscode/
+PMZLOGS.md

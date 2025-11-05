@@ -1,0 +1,170 @@
+# .github/workflows/destroy.yml
+
+name: Destruir Infraestrutura
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "O que destruir: app, bootstrap, both"
+        type: choice
+        options:
+          - app
+          - bootstrap
+          - both
+        default: both
+      aws_role_arn:
+        description: "ARN da Role AWS (opcional; caso contrário usa a variável do repositório)"
+        required: false
+        default: ""
+      confirm:
+        description: "Digite DESTROY para confirmar"
+        required: true
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+    steps:
+      # Clona o repositório
+      - name: Baixar repositório
+        uses: actions/checkout@v3
+
+      # Exige confirmação explícita (DESTROY) para evitar execuções acidentais
+      - name: Confirmar ação
+        run: |
+          if [ "${{ github.event.inputs.confirm }}" != "DESTROY" ]; then
+            echo "Confirmation mismatch. Type DESTROY to proceed." >&2
+            exit 1
+          fi
+
+      # (Opcional) Baixa o artifact do bootstrap para tentar obter o ARN
+      - name: Baixar artifact do bootstrap (último sucesso)
+        id: dl-bootstrap-artifacts
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: bootstrap.yml
+          workflow_conclusion: success
+          name: bootstrap-outputs
+          path: bootstrap_outputs
+          if_no_artifact_found: warn
+        continue-on-error: true
+
+      # Se existir, carrega o ARN do arquivo gerado pelo bootstrap
+      - name: Carregar AWS_ROLE_ARN do artifact (se existir)
+        run: |
+          if [ -f bootstrap_outputs/aws_role_arn.txt ]; then
+            ARN=$(cat bootstrap_outputs/aws_role_arn.txt)
+            if [ -n "$ARN" ]; then
+              echo "Using AWS_ROLE_ARN from artifact: $ARN"
+              echo "AWS_ROLE_ARN=$ARN" >> $GITHUB_ENV
+            fi
+          else
+            echo "No artifact found. Will rely on repo var or inputs."
+          fi
+
+      # Resolve o ARN: artifact -> input -> variável de repositório
+      - name: Resolver AWS_ROLE_ARN
+        env:
+          INPUT_AWS_ROLE_ARN: ${{ github.event.inputs.aws_role_arn }}
+          REPO_AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          ARTIFACT_AWS_ROLE_ARN: ${{ env.AWS_ROLE_ARN }}
+        run: |
+          if [ -n "${ARTIFACT_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${ARTIFACT_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          elif [ -n "${INPUT_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${INPUT_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          elif [ -n "${REPO_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${REPO_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          else
+            echo "::error::AWS_ROLE_ARN não resolvido. Forneça input aws_role_arn, use o artifact do bootstrap ou defina a variável de repositório AWS_ROLE_ARN."; exit 1
+          fi
+
+      # Instala o Terraform
+      - name: Instalar Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_wrapper: false
+
+      # Configura credenciais AWS via OIDC assumindo a Role resolvida
+      - name: Configurar credenciais AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Destrói os recursos do App; antes, esvazia os buckets do app (se existirem)
+      - name: Destruir App (Terraform)
+        if: ${{ inputs.what == 'app' || inputs.what == 'both' }}
+        run: |
+          set -euo pipefail
+          # Esvazia buckets do App antes do destroy para evitar bloqueios
+          FILE="terraform/terraform.tfvars"
+          get() { sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]+)\"[[:space:]]*$/\1/p" "$FILE" | tail -n1; }
+          INPUT_BUCKET=$(get input_bucket_name || true)
+          OUTPUT_BUCKET=$(get output_bucket_name || true)
+          for BUCKET in "$INPUT_BUCKET" "$OUTPUT_BUCKET"; do
+            if [ -n "$BUCKET" ] && aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+              echo "Emptying bucket $BUCKET"
+              VERSIONS_JSON=$(aws s3api list-object-versions --bucket "$BUCKET" --output json)
+              echo "$VERSIONS_JSON" | jq '[.Versions[]? | {Key:.Key, VersionId:.VersionId}]' > /tmp/versions.json
+              echo "$VERSIONS_JSON" | jq '[.DeleteMarkers[]? | {Key:.Key, VersionId:.VersionId}]' > /tmp/deletemarkers.json
+              for FILE in /tmp/versions.json /tmp/deletemarkers.json; do
+                if [ -s "$FILE" ] && [ "$(jq 'length' "$FILE")" -gt 0 ]; then
+                  jq -c '{Objects: .}' "$FILE" > /tmp/delete.json
+                  aws s3api delete-objects --bucket "$BUCKET" --delete file:///tmp/delete.json || true
+                fi
+              done
+              aws s3 rm "s3://$BUCKET" --recursive || true
+            fi
+          done
+          terraform -chdir=./terraform init
+          terraform -chdir=./terraform destroy -auto-approve
+
+      # Destrói os recursos do bootstrap via Terraform (exceto bucket S3 do tfstate)
+      - name: Destruir Bootstrap (Terraform, sem apagar S3 do tfstate)
+        if: ${{ inputs.what == 'bootstrap' || inputs.what == 'both' }}
+        run: |
+          set -euo pipefail
+          terraform -chdir=./terraform-bootstrap init
+          terraform -chdir=./terraform-bootstrap destroy -auto-approve \
+            -target=aws_iam_role_policy_attachment.attach \
+            -target=aws_iam_role.github_actions \
+            -target=aws_iam_policy.github_actions \
+            -target=aws_iam_openid_connect_provider.github \
+            -target=aws_dynamodb_table.terraform_state_lock || true
+
+      # Esvazia e deleta o bucket S3 de tfstate no final (fora do Terraform)
+      - name: Apagar bucket S3 do tfstate (Bootstrap)
+        if: ${{ inputs.what == 'bootstrap' || inputs.what == 'both' }}
+        run: |
+          set -euo pipefail
+          FILE="terraform-bootstrap/terraform.tfvars"
+          get() { sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]+)\"[[:space:]]*$/\1/p" "$FILE" | tail -n1; }
+          BUCKET=$(get tfstate_bucket_name || true)
+          if [ -n "$BUCKET" ] && aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+            echo "Emptying tfstate bucket $BUCKET"
+            VERSIONS_JSON=$(aws s3api list-object-versions --bucket "$BUCKET" --output json)
+            echo "$VERSIONS_JSON" | jq '[.Versions[]? | {Key:.Key, VersionId:.VersionId}]' > /tmp/versions.json
+            echo "$VERSIONS_JSON" | jq '[.DeleteMarkers[]? | {Key:.Key, VersionId:.VersionId}]' > /tmp/deletemarkers.json
+            for FILE in /tmp/versions.json /tmp/deletemarkers.json; do
+              if [ -s "$FILE" ] && [ "$(jq 'length' "$FILE")" -gt 0 ]; then
+                jq -c '{Objects: .}' "$FILE" > /tmp/delete.json
+                aws s3api delete-objects --bucket "$BUCKET" --delete file:///tmp/delete.json || true
+              fi
+            done
+            aws s3 rm "s3://$BUCKET" --recursive || true
+            echo "Deleting bucket $BUCKET"
+            aws s3api delete-bucket --bucket "$BUCKET" --region $AWS_REGION || true
+          else
+            echo "tfstate_bucket_name not set or bucket not accessible. Skip."
+          fi
+
+

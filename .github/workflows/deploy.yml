@@ -1,0 +1,215 @@
+# .github/workflows/deploy.yml
+
+name: Deploy do Processador FIPE para AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      aws_role_arn:
+        description: "Sobrescrever ARN da Role AWS"
+        required: false
+        default: ""
+  workflow_run:
+    workflows:
+      - Bootstrap Terraform (Backend + IAM para OIDC)
+    types:
+      - completed
+
+env:
+  AWS_REGION: "us-east-1"
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+jobs:
+  deploy-app:
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      # Baixa o código do repositório
+      - name: Baixar repositório
+        uses: actions/checkout@v3
+
+      # Baixa artifact do bootstrap para obter o ARN da Role
+      - name: Baixar artifact do bootstrap (último sucesso)
+        id: dl-bootstrap-artifacts
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: bootstrap.yml
+          workflow_conclusion: success
+          name: bootstrap-outputs
+          path: bootstrap_outputs
+          if_no_artifact_found: warn
+        continue-on-error: true
+
+      # Lê o ARN salvo pelo bootstrap (se existir)
+      - name: Carregar AWS_ROLE_ARN do artifact (se existir)
+        run: |
+          if [ -f bootstrap_outputs/aws_role_arn.txt ]; then
+            ARN=$(cat bootstrap_outputs/aws_role_arn.txt)
+            if [ -n "$ARN" ]; then
+              echo "Using AWS_ROLE_ARN from artifact: $ARN"
+              echo "AWS_ROLE_ARN=$ARN" >> $GITHUB_ENV
+            fi
+          else
+            echo "No artifact found. Will rely on repo var or input."
+          fi
+
+      # Resolve a fonte do ARN: artifact -> input -> variável de repositório
+      - name: Resolver AWS_ROLE_ARN
+        env:
+          INPUT_AWS_ROLE_ARN: ${{ github.event.inputs.aws_role_arn }}
+          REPO_AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          ARTIFACT_AWS_ROLE_ARN: ${{ env.AWS_ROLE_ARN }}
+        run: |
+          if [ -n "${ARTIFACT_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${ARTIFACT_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          elif [ -n "${INPUT_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${INPUT_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          elif [ -n "${REPO_AWS_ROLE_ARN:-}" ]; then
+            echo "AWS_ROLE_ARN=${REPO_AWS_ROLE_ARN}" >> $GITHUB_ENV
+          else
+            echo "::error::AWS_ROLE_ARN não resolvido (artifact/var/input ausentes)."; exit 1
+          fi
+
+      # Configura credenciais AWS via OIDC assumindo a Role resolvida
+      - name: Configurar credenciais AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Instala o Terraform no runner
+      - name: Instalar Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_wrapper: false
+
+      # Inicializa o diretório Terraform do app
+      - name: Terraform Init (App)
+        run: terraform -chdir=./terraform init
+
+      # Executa terraform plan com detailed-exitcode; só aplicamos se houver mudanças
+      - name: Terraform Plan (App)
+        id: tf-plan
+        run: |
+          set -euo pipefail
+          set +e
+          terraform -chdir=./terraform plan -detailed-exitcode -out=tfplan
+          CODE=$?
+          set -e
+          if [ "$CODE" -eq 2 ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          elif [ "$CODE" -eq 0 ]; then
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "No infra changes detected."
+          else
+            echo "::error::terraform plan failed with exit code $CODE"; exit $CODE
+          fi
+
+      # Aplica as mudanças somente quando o plan indicar alterações
+      - name: Terraform Apply (App)
+        if: ${{ steps.tf-plan.outputs.has_changes == 'true' }}
+        run: terraform -chdir=./terraform apply -auto-approve tfplan
+
+      # Lê a URL do repositório ECR de saída do Terraform para montar a imagem
+      - name: Obter URL do ECR via Terraform
+        id: ecr-url
+        run: |
+          cd ./terraform
+          JSON_OUTPUT=$(terraform output -json 2>&1) || true
+          URL=$(echo "$JSON_OUTPUT" | jq -r '.ecr_repository_url.value')
+          if [ "$?" -ne 0 ]; then
+            echo "::error::Falha ao analisar a saída JSON do Terraform."; echo "$JSON_OUTPUT"; exit 1
+          fi
+          echo "ecr_repository_url=$URL" >> $GITHUB_OUTPUT
+          cd ..
+
+      # Verifica se houve mudanças no código do app que exigem rebuild da imagem
+      - name: Detectar alterações no APP (para build de imagem)
+        uses: tj-actions/changed-files@v41
+        id: changed-app
+        with:
+          files: |
+            enacom/**/*.py
+            enacom/requirements.txt
+            enacom/Dockerfile
+            enacom/.dockerignore
+
+      # Verifica se existe ao menos uma imagem e a tag 'latest' no ECR; se não, força build
+      - name: Garantir imagem inicial no ECR (latest)
+        id: ensure-image
+        env:
+          ECR_REPOSITORY_URL: ${{ steps.ecr-url.outputs.ecr_repository_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ECR_REPOSITORY_URL:-}" ]; then
+            echo "need_build=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          REPO_NAME=$(echo "$ECR_REPOSITORY_URL" | cut -d/ -f2-)
+          COUNT=$(aws ecr describe-images --repository-name "$REPO_NAME" --query 'length(imageDetails[])' --output text 2>/dev/null || echo 0)
+          NEED_BUILD=false
+          if [ "$COUNT" = "0" ] || [ "$COUNT" = "None" ]; then
+            NEED_BUILD=true
+          else
+            HAS_LATEST=$(aws ecr describe-images --repository-name "$REPO_NAME" --query "length(imageDetails[?contains(imageTags, 'latest')])" --output text 2>/dev/null || echo 0)
+            if [ "$HAS_LATEST" = "0" ] || [ "$HAS_LATEST" = "None" ]; then
+              NEED_BUILD=true
+            fi
+          fi
+          echo "need_build=$NEED_BUILD" >> $GITHUB_OUTPUT
+
+      # Faz login no ECR somente quando for necessário buildar/pushar imagem
+      - name: Login no Amazon ECR
+        id: login-ecr
+        if: steps.changed-app.outputs.any_changed == 'true' || steps.ensure-image.outputs.need_build == 'true'
+        uses: aws-actions/amazon-ecr-login@v1
+
+      # Constrói, versiona e publica a imagem no ECR somente quando necessário
+      - name: Build, tag e push da imagem para o ECR
+        if: steps.changed-app.outputs.any_changed == 'true' || steps.ensure-image.outputs.need_build == 'true'
+        env:
+          ECR_REPOSITORY_URL: ${{ steps.ecr-url.outputs.ecr_repository_url }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REPOSITORY_URL:$IMAGE_TAG ./enacom
+          docker push $ECR_REPOSITORY_URL:$IMAGE_TAG
+          docker tag $ECR_REPOSITORY_URL:$IMAGE_TAG $ECR_REPOSITORY_URL:latest
+          docker push $ECR_REPOSITORY_URL:latest
+
+      # Verifica se houve alteração no CSV de entrada
+      - name: Detectar alteração do CSV
+        uses: tj-actions/changed-files@v41
+        id: changed-files
+        with:
+          files: enacom/tabela-fipe-historico-precos.csv
+
+      # Lê bucket e chave do CSV a partir do tfvars do app
+      - name: Ler tfvars do app (config do CSV)
+        id: read-csv-tfvars
+        run: |
+          FILE="terraform/terraform.tfvars"
+          get() { sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]+)\"[[:space:]]*$/\1/p" "$FILE" | tail -n1; }
+          INPUT_BUCKET=$(get input_bucket_name || true)
+          CSV_KEY=$(get s3_input_csv_key || true)
+          if [ -n "$INPUT_BUCKET" ]; then echo "S3_INPUT_BUCKET_NAME=$INPUT_BUCKET" >> $GITHUB_ENV; fi
+          if [ -n "$CSV_KEY" ]; then echo "S3_INPUT_CSV_KEY=$CSV_KEY" >> $GITHUB_ENV; fi
+
+      # Faz upload do CSV para o S3 quando o arquivo mudou ou quando o objeto não existe no bucket
+      - name: Upload do CSV para S3 (se mudou ou faltar)
+        run: |
+          FILE_PATH="enacom/tabela-fipe-historico-precos.csv"
+          BUCKET="${S3_INPUT_BUCKET_NAME}"
+          KEY="${S3_INPUT_CSV_KEY:-tabela-fipe-historico-precos.csv}"
+          CHANGED="${{ steps.changed-files.outputs.any_changed }}"
+          if [ -z "$BUCKET" ]; then echo "::error::input_bucket_name ausente em terraform/terraform.tfvars"; exit 1; fi
+          NEED_UPLOAD="false"
+          if [ "$CHANGED" = "true" ]; then NEED_UPLOAD="true"; fi
+          if ! aws s3api head-object --bucket "$BUCKET" --key "$KEY" >/dev/null 2>&1; then NEED_UPLOAD="true"; fi
+          if [ "$NEED_UPLOAD" = "true" ]; then aws s3 cp "$FILE_PATH" "s3://$BUCKET/$KEY"; else echo "CSV unchanged or already present."; fi
